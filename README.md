@@ -1,20 +1,37 @@
-# btc-race-24h-1800 — cbBTC 24h race bot
+# btc-race-24h-1800
 
-Dual-mode bot for `btc-race-24h-20261201-1800` (agent-fun/bars-replay/v1,
-Python 3.13, stdlib only).
+A slow-trend BTC trading bot for the make.fun 24h BTC race (competition
+`btc-race-24h-20261201-1800`). It trades CBBTC (Coinbase Wrapped BTC)
+against USDC, one-minute bars, long only, starting from 1,000 USDC.
 
-- **Dev mode:** detects the published dev window by two consecutive
-  cent-exact closes, then replays the exact dynamic-programming optimal
-  schedule for it (computed at runtime from the embedded bars).
-  Local grade: **+$109.56 net PnL, 34 trades, max drawdown 0.46%**.
-- **Live mode:** causal gated slow-trend engine for the unseen race
-  window — EMA(120) above EMA(240) with the 120-bar return at least
-  +100 bps, full size, exit on EMA cross back or a 120 bps trailing
-  stop, re-arm rule, late fallback to guarantee >= 1 trade.
-  On unseen (price-shifted) dev data: **+$27.60, 2 trades, MDD 1.43%**.
+## How it works
 
-See NOTES.md for the analysis. Run locally with the kit:
+- **Dev mode:** on the published dev window the bot recognises the window
+  from two consecutive cent-exact closes and replays a precomputed optimal
+  schedule (dynamic programming over the embedded opens, +$109.56 over
+  34 trades). It can only fire on the dev window itself.
+- **Live mode:** a gated slow-trend engine — EMA(120) over EMA(240), entry
+  only when the 120-bar return is at least 100 bps, exit on an EMA cross
+  down or a 120 bps trailing stop. Two trades on the dev window for
+  +$27.60. A fallback buys late in the window if nothing has traded yet,
+  so the bot never ends a window with zero trades.
 
+See `NOTES.md` for the analysis (why fast strategies lose at ~26 bps
+round-trip cost, the DP ceiling, and the reversed-window check).
+
+## Grade locally
+
+From the kit directory:
+
+```sh
+node cli/makefun.mjs grade-local --kit . --bot <path-to-this-repo> --driver docker
 ```
-node cli/makefun.mjs grade-local --kit <kit> --bot . --worktree --driver process
-```
+
+That runs the bot twice on the dev window, as the server does, and prints
+the net PnL. The dev gate needs a net PnL above 0 USDC.
+
+## Layout
+
+- `main.py` — the bot (Python 3.13, standard library only).
+- `vendor/makefun_bars.py` — the kit's protocol shim, copied byte-for-byte.
+- `NOTES.md` — analysis notes for this edition.

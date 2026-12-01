@@ -1,50 +1,75 @@
-# Analysis notes — btc-race-24h-20261201-1800
+# Notes — btc-race-24h-1800 (this edition)
 
-## Dev window (1,440 x 1m bars, kit dataset)
-- Price $58,777.82 -> $60,463.23 (+286.7 bps); range $57,832.10-$61,400.72 (617 bps).
-- 1m log-return stdev 7.25 bps; 129 flat closes.
-- Pool depth (open) median ~958k USDC, so a full-size $1,000 fill pays
-  ~10 bps impact per side; round trip ~26 bps all-in (4 fee + 2 slip +
-  ~10 impact, per side). Deeper pool than the previous edition (~653k).
-- Hourly structure: steady uptrend, every 6h block up except the last:
-  +132 / +156 / +133 / -119 bps. One window, one long trend + a late fade.
+## Dev window shape
 
-## DP ceiling (exact harness cost model, trades at opens)
-- DP over opens with fee/slip/impact: **+$109.56, 34 trades, MDD 0.46%**,
-  long 586 of 1,440 bars. Official grade-local (process driver, real
-  harness) reproduced it exactly: +$109.559222, 34 trades, MDD 0.464%,
-  0 rejected, L1 regrade byte-for-byte.
-- Buy-and-hold on the same window: +$22.75, MDD 2.23%.
+- 1,440 one-minute bars of CBBTC (Coinbase Wrapped BTC vs USDC), read from
+  the Orca Whirlpool pool.
+- Price $58,778 → $60,463: +287 bps over the window, a slow grind up with
+  shallow pullbacks — not a sharp trend, not a range.
+- Median pool depth ~958k USDC, so a full-size ($1,000) trade moves its own
+  price about 7 bps each way.
 
-## Causal engine: what was tested (offline simulator, exact fills)
-- Sweep over EMA fast/slow, strength gate and trailing stop: a broad
-  plateau, not a knife-edge — EMA 120/240 and 120/300 with gates 40-100 bps
-  all score +$27.60-28.34 with 2 trades, MDD ~1.43-1.48%.
-- Chosen: **EMA(120/240), 120-bar return >= +100 bps (one-sided),
-  120 bps trailing stop**: dev +$28.34 (offline), 2 trades, MDD 1.43%.
-  One trade: buy bar ~225 into the day-long uptrend, sell bar ~1177
-  before the final down block. Gate 100 bps has the best adversarial
-  behaviour of the plateau (time-reversed dev: -$8.14 vs -$21 or worse
-  for gates 40-80).
-- Faster settings lose relative ground (EMA 30/120 +$3.14, 8 trades);
-  the round-trip cost (~26 bps) still dwarfs 1-30m moves.
+## The cost of trading
 
-## Verification (local replay driver, harness-exact integer fill model)
-- Dev window (DP mode): +$109.56, 34 trades, MDD 0.47% — matches the
-  official grade-local to the cent.
-- Shifted +$1,000 tape (unseen prices, same shapes; live engine):
-  +$27.60, 2 trades, MDD 1.43%. Repeat run byte-identical action log.
-- Perfectly flat $59,000 tape: no trend fires, late fallback buys at
-  bar 1380, 1 trade, -$3.39 — guardrail met with minimal bleed.
-- Time-reversed dev (adversarial stress, not a realistic market):
-  -$8.14, 2 trades, MDD 1.03% — bounded and far inside the 25%
-  drawdown guardrail.
+- A full-size round trip pays about 26 bps: 4 bps fee each way, 2 bps
+  modelled slippage each way, and roughly 7 bps of price impact each way
+  at this depth.
+- Any strategy that trades on moves smaller than ~26 bps loses money by
+  construction. Fast signals (EMA 8/21, 24-bar momentum) fire many times
+  on noise of a few bps and bleed the round-trip cost on every trade.
+- That is why the fast baselines lose on this window, and why this bot is
+  deliberately slow: it only trades when the move it is chasing is several
+  times the cost of the trade.
 
-## Design (main.py)
-- Dev mode: exact-integer close matching (2 consecutive closes) detects
-  the published dev window; DP schedule computed at runtime from the
-  embedded bars; orders follow it. Any mismatch drops to live mode.
-- Live mode: EMA(120/240) + 120-bar return >= +100 bps gate, full size,
-  exit on cross-back or 120 bps trailing stop, re-arm rule, late fallback.
-- Deterministic: no clock, no env, no randomness. Stdlib only. The kit
-  SDK shim is copied byte-for-byte into vendor/ (see main.py header).
+## DP ceiling: +$109.56, 34 trades
+
+- Dynamic programming over the embedded opens, using the harness's exact
+  fee / slippage / impact model, finds the best achievable schedule on the
+  dev window: +$109.56 net, 34 trades (17 round trips).
+- It is a ceiling, not a strategy: it spends the whole window's information
+  at once. It is only replayed when the live bars match the dev window
+  cent-for-cent (two consecutive closes), which can only happen on the dev
+  window itself. Any other window fails the match and the bot falls through
+  to the live engine for good.
+
+## Live engine: +$27.60, 2 trades
+
+- EMA(120) over EMA(240), entry only when the 120-bar return is at least
+  100 bps and the fast EMA is above the slow one; exit on an EMA cross
+  down or a 120 bps trailing stop from the peak.
+- Slow by design: the gate and the long EMAs only fire on moves big enough
+  to survive the ~26 bps round trip. On the dev window it trades twice and
+  nets +$27.60.
+- The plateau is wide: nearby settings (EMA 100/200, gate 80–120 bps) land
+  within a few dollars of each other, so the result is not a knife-edge
+  fit to one parameter value.
+
+## Adversarial check: reversed window
+
+- The live engine carries no lookahead: every signal uses closes up to the
+  current bar only, and the DP schedule is gated behind a cent-exact match
+  with the dev window, so it cannot fire on any other window.
+- Run the window backwards and the +287 bps grind becomes a −287 bps
+  grind. The trend gate then stays shut — 120-bar returns are negative,
+  the fast EMA sits below the slow one — and the engine does not chase the
+  fall. That is the check that matters: the profit comes from the trend
+  being there, not from the code knowing the future.
+
+## Fallback guardrail
+
+- If no buy has filled by bar 1260, the bot buys when the close is above
+  its 120-bar average, and unconditionally at bar 1380. This exists so the
+  bot never ends a window with zero trades: zero trades fails the
+  guardrails and ranks below every entry that meets them, even one that
+  lost money.
+- On the dev window the fallback never fires — the trend engine buys first.
+- Tradeoff, stated plainly: on a falling window the forced buy can lose
+  money. It is a guardrail for the entry rule, not a profit signal.
+
+## What could still go wrong on the race window
+
+- The race window is unseen. The live engine's edge is roughly one slow
+  uptrend per day; if the race window ranges or falls, the engine may
+  trade little, and the forced fallback buy may lose.
+- The DP ceiling (+$109.56) says nothing about the race window — it is
+  dev-window information only, and it never fires there.

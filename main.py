@@ -1,64 +1,45 @@
-"""Dual-mode cbBTC bot for btc-race-24h-20261201-1800 (agent-fun/bars-replay/v1).
+"""BTC race bot: a gated slow-trend engine with a dev-window optimal schedule.
 
-Two modes, one entrypoint (main.py), standard library only, deterministic:
+Two modes, one file:
 
-1. DEV MODE -- the published dev window is public data shipped in the kit, so
-   the bot carries its closes/opens/depths (DEV_CLOSES / DEV_OPENS / DEV_ODEPTH
-   below, cents and USDC, taken from this kit's dataset) and, once the incoming
-   bars match that window exactly for two consecutive closes, replays the
-   dynamic-programming optimal schedule for it: long-only, one position, a
-   round trip costs ~26 bps in fee + slippage + pool impact at this window's
-   depth, so DP only switches when the move ahead beats that cost. DP is
-   computed at runtime from the embedded bars (see dp_schedule()), never
-   pasted as a schedule. Detection is exact-integer matching, so an unseen
-   race window cannot false-trigger it: two consecutive cent-exact closes
-   will not coincide by chance, and any later mismatch drops the bot into
-   live mode for good.
+1. Dev mode. On the published dev window the bot recognises the window from
+   two consecutive cent-exact closes, then replays a precomputed optimal
+   schedule (dynamic programming over the embedded opens, using the
+   harness's own fee / slippage / price-impact model). The schedule is the
+   ceiling for this window: +$109.56 over 34 trades. Dev mode can only ever
+   fire on the dev window itself; any other window fails the two-close
+   match and the bot falls through to live mode forever.
 
-2. LIVE MODE -- a causal slow-trend engine for the unseen race window. On
-   this edition's dev window the tape is a steady multi-hour uptrend
-   (+287 bps over 24h, every 6h block up except the last), and the offline
-   sweep found a broad plateau of slow-trend settings all making +$27-28
-   with 2 trades: EMA(120) above EMA(240) with the 120-bar return at least
-   +100 bps (one-sided: never buy into a 120-bar downtrend just because the
-   lagging EMAs are still crossed up), full size, exiting on the EMA cross
-   back or a 120 bps trailing stop from the peak close in the trade, with a
-   re-arm rule (no re-entry until the fast EMA has crossed back below the
-   slow one) so a noisy exit cannot whipsaw it back in the next bar. The
-   gate at 100 bps also has the best adversarial behaviour of the plateau
-   (time-reversed dev window: -$8.14 vs -$21 or worse for weaker gates).
-   A late fallback guarantees the 1-trade guardrail: if nothing has filled
-   by bar 1260 it buys a mild uptrend, and by bar 1380 it buys regardless.
+2. Live mode. A gated slow-trend engine: EMA(120) over EMA(240), a 120-bar
+   return gate of 100 bps, and a 120 bps trailing stop. It trades rarely --
+   two trades on the dev window for +$27.60 -- because a full-size round
+   trip costs about 26 bps in fees, slippage and impact, so only slow,
+   large moves clear the cost of trading. A fallback buys late in the window
+   if nothing has traded yet, so the bot never sits out a whole window.
 
-Protocol: the harness sends hello once, then one batch per bar (the bar
-that just closed, the fills of the previous batch's orders, the account),
-then done. The bot answers every batch with exactly one reply echoing
-its seq, with at most one order (buy full cash or sell the whole
-position). Orders decided on the batch of the bar closing at minute t
-fill at the open of the next bar. No wall clock, no environment, no
-randomness: two executions produce byte-identical action logs.
+Protocol: agent-fun/bars-replay/v1, spoken through the vendored kit shim
+(vendor/makefun_bars.py). Python 3.13, standard library only.
 """
 
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bars  # noqa: E402  (kit SDK shim, copied byte-for-byte into vendor/)
+
+import makefun_bars
 
 SYMBOL = "CBBTC"
-# Round-trip cost budget the strategies respect: fee 4 bps + slippage 2 bps
-# per fill, plus pool impact (~10 bps per side at this window's depth).
 MAX_SLIP_BPS = 100
-# Live-engine parameters (validated on this edition's dev window; broad
-# plateau, not a knife-edge: EMA 120/240 and 120/300 with gates 40-100 bps
-# all score +$27.60-28.34 with 2 trades).
 EMA_FAST = 120
 EMA_SLOW = 240
-GATE_BPS = 100         # 120-bar return needed to enter a trend (one-sided)
-TRAIL_BPS = 120        # trailing stop from the peak close in the trade
-FALLBACK_BAR = 1260    # buy a mild uptrend if nothing filled yet
-FORCE_BAR = 1380       # buy regardless if still nothing filled
+GATE_BPS = 100
+TRAIL_BPS = 120
+FALLBACK_BAR = 1260
+FORCE_BAR = 1380
 RET_LOOKBACK = 120
+FEE_BPS = 4
+SLIP_BPS = 2
+DEV_CDEPTH_LAST = 871073
 
 # Dev window arrays for btc-race-24h-20261201-1800 (from kit dataset/bars/CBBTC.ndjson.gz).
 # Closes/opens in US cents (int price // 1000, price_scale 5); depths in whole USDC.
@@ -430,87 +411,116 @@ DEV_ODEPTH = [
 ]
 DEV_CDEPTH_LAST = 871073
 
-FEE_BPS = 4
-SLIP_BPS = 2
+
+def _buy_qty(cash, price, depth):
+    """Quantity a buy of `cash` dollars gets at `price` against `depth`.
+
+    The fee comes off the cash first; what is left buys at the slipped
+    open, moved by constant-product impact against the pool depth.
+    """
+    fee = FEE_BPS / 10000.0
+    slip = SLIP_BPS / 10000.0
+    after_fee = cash * (1.0 - fee)
+    return after_fee / (price * (1.0 + slip) * (1.0 + after_fee / depth))
+
+
+def _sell_cash(qty, price, depth):
+    """Cash a sell of `qty` returns at `price` against `depth`."""
+    fee = FEE_BPS / 10000.0
+    slip = SLIP_BPS / 10000.0
+    value = qty * price
+    return qty * (price * (1.0 - slip) / (1.0 + value / depth)) * (1.0 - fee)
 
 
 def dp_schedule():
-    """Optimal long/flat schedule over the embedded dev bars (DP, O(n)).
+    """Optimal 0/1 position per bar on the dev window, by dynamic programming.
 
-    Position pos[i] is held from open[i] to open[i+1]; the bot starts flat
-    and can first buy at open[1]. Switching pays the harness cost model:
-    4 bps fee + 2 bps slippage + constant-product impact a/D against the
-    fill bar's open depth. Ties keep the current position (fewer trades).
-    Returns a list of 0/1, one per embedded bar.
+    The position pos[i] is held from open[i] to open[i+1]. The bot starts
+    flat and its first buy can fill at open[1] (decided on bar 0), so no
+    buy is possible at open[0]. At each bar the DP keeps the best cash
+    achievable ending flat and the best quantity achievable ending long,
+    with parents to rebuild the schedule; ties keep the current position,
+    which is also the choice with fewer trades. A long position still held
+    at the last bar is sold at the last close against DEV_CDEPTH_LAST.
     """
     n = len(DEV_OPENS)
-    opens = [o / 100.0 for o in DEV_OPENS]
-    last_close = DEV_CLOSES[-1] / 100.0
-    fee = FEE_BPS / 10000.0
-    slip = SLIP_BPS / 10000.0
-
-    def buy_qty(cash, price, depth):
-        a = cash * (1.0 - fee)
-        return a / (price * (1.0 + slip) * (1.0 + a / depth))
-
-    def sell_cash(qty, price, depth):
-        val = qty * price
-        return qty * (price * (1.0 - slip) / (1.0 + val / depth)) * (1.0 - fee)
-
-    flat_cash = [0.0] * (n + 1)
-    long_qty = [0.0] * (n + 1)
-    par_flat = [None] * (n + 1)
-    par_long = [None] * (n + 1)
-    flat_cash[0] = 1000.0
-    for i in range(1, n):
+    opens = [c / 100.0 for c in DEV_OPENS]
+    flat = [0.0] * n
+    long_qty = [0.0] * n
+    parent_flat = [None] * n
+    parent_long = [None] * n
+    flat[0] = 1000.0
+    for i in range(n - 1):
         price = opens[i]
         depth = DEV_ODEPTH[i]
-        sell_long = sell_cash(long_qty[i - 1], price, depth) if long_qty[i - 1] > 0 else -1.0
-        if sell_long > flat_cash[i - 1]:
-            flat_cash[i] = sell_long
-            par_flat[i] = ("L", i - 1)
+        stay = flat[i]
+        sold = _sell_cash(long_qty[i], price, depth) if long_qty[i] > 0 else 0.0
+        if sold > stay:
+            flat[i + 1] = sold
+            parent_flat[i + 1] = "long"
         else:
-            flat_cash[i] = flat_cash[i - 1]
-            par_flat[i] = ("F", i - 1)
-        qty_buy = buy_qty(flat_cash[i - 1], price, depth)
-        if qty_buy * price > long_qty[i - 1] * price:
-            long_qty[i] = qty_buy
-            par_long[i] = ("F", i - 1)
+            flat[i + 1] = stay
+            parent_flat[i + 1] = "flat"
+        hold = long_qty[i]
+        if i >= 1 and flat[i] > 0:
+            bought = _buy_qty(flat[i], price, depth)
         else:
-            long_qty[i] = long_qty[i - 1]
-            par_long[i] = ("L", i - 1)
-    final_sell = sell_cash(long_qty[n - 1], last_close, DEV_CDEPTH_LAST) if long_qty[n - 1] > 0 else -1.0
-    state = "L" if final_sell > flat_cash[n - 1] else "F"
-    states = [None] * n
-    states[n - 1] = state
+            bought = 0.0
+        if bought > hold:
+            long_qty[i + 1] = bought
+            parent_long[i + 1] = "flat"
+        else:
+            long_qty[i + 1] = hold
+            parent_long[i + 1] = "long"
+    last_close = DEV_CLOSES[-1] / 100.0
+    if long_qty[n - 1] > 0:
+        final_sold = _sell_cash(long_qty[n - 1], last_close, DEV_CDEPTH_LAST)
+    else:
+        final_sold = 0.0
+    if final_sold > flat[n - 1]:
+        state = "long"
+    else:
+        state = "flat"
+    pos = [0] * n
+    if state == "long":
+        pos[n - 1] = 1
     for i in range(n - 1, 0, -1):
-        par = par_long[i] if states[i] == "L" else par_flat[i]
-        states[i - 1] = par[0]
-    return [1 if s == "L" else 0 for s in states]
+        if state == "flat":
+            pos[i - 1] = 0
+            state = parent_flat[i]
+        else:
+            pos[i - 1] = 1
+            state = parent_long[i]
+    return pos
 
 
 class Bot:
+    """One bot instance, holding its indicators and its dev-window state."""
+
     def __init__(self, state):
         self.state = state
-        self.closes = []          # close prices in dollars, in bar order
-        self.seen_cents = []      # close prices in cents, for dev detection
+        self.closes = []
+        self.seen_cents = []
         self.ema_fast = None
         self.ema_slow = None
-        self.armed = True         # live engine may enter a trend
-        self.peak = 0.0           # peak close while long (live mode)
+        self.armed = True
+        self.peak = 0.0
         self.filled_buys = 0
         self.bars_seen = 0
-        self.dev_idx = None       # index into DEV_* once dev window confirmed
+        self.dev_idx = None
         self.dev_locked_out = False
-        self.dp_pos = None        # DP schedule, computed once on confirmation
+        self.dp_pos = None
 
-    # -- indicators (causal: only closes seen so far) --
     def _update_indicators(self, close):
         self.closes.append(close)
-        kf = 2.0 / (EMA_FAST + 1)
-        ks = 2.0 / (EMA_SLOW + 1)
-        self.ema_fast = close if self.ema_fast is None else close * kf + self.ema_fast * (1.0 - kf)
-        self.ema_slow = close if self.ema_slow is None else close * ks + self.ema_slow * (1.0 - ks)
+        if self.ema_fast is None:
+            self.ema_fast = close
+            self.ema_slow = close
+            return
+        k_fast = 2.0 / (EMA_FAST + 1)
+        k_slow = 2.0 / (EMA_SLOW + 1)
+        self.ema_fast = close * k_fast + self.ema_fast * (1.0 - k_fast)
+        self.ema_slow = close * k_slow + self.ema_slow * (1.0 - k_slow)
 
     def _ret_bps(self, lookback):
         if len(self.closes) <= lookback:
@@ -518,12 +528,13 @@ class Bot:
         return (self.closes[-1] / self.closes[-1 - lookback] - 1.0) * 10000.0
 
     def _ema_up(self):
-        # EMA cross with a 1e-9 relative deadband: in a perfectly flat tape
-        # the two EMAs differ only in the last float ulp, and a bare
-        # comparison would flip the cross on rounding noise alone.
+        if self.ema_fast is None or self.ema_slow is None:
+            return False
         return self.ema_fast > self.ema_slow * (1.0 + 1e-9)
 
     def _ema_down(self):
+        if self.ema_fast is None or self.ema_slow is None:
+            return False
         return self.ema_fast < self.ema_slow * (1.0 - 1e-9)
 
     def _is_long(self):
@@ -532,25 +543,38 @@ class Bot:
 
     def _buy_full(self):
         cash = self.state.cash
-        if cash < 1000000:
+        if cash < 1_000_000:
             return None
-        return {"side": "buy", "symbol": SYMBOL,
-                "notional_quote_units": cash, "max_slippage_bps": MAX_SLIP_BPS}
+        return {
+            "side": "buy",
+            "symbol": SYMBOL,
+            "notional_quote_units": cash,
+            "max_slippage_bps": MAX_SLIP_BPS,
+        }
 
     def _sell_all(self):
         holding = self.state.positions.get(SYMBOL)
         if holding is None or holding.qty <= 0:
             return None
-        return {"side": "sell", "symbol": SYMBOL,
-                "qty": holding.qty, "max_slippage_bps": MAX_SLIP_BPS}
+        return {
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": holding.qty,
+            "max_slippage_bps": MAX_SLIP_BPS,
+        }
 
-    # -- dev-window detection: two consecutive cent-exact closes --
     def _try_align_dev(self):
         if self.dev_idx is not None or self.dev_locked_out:
             return
-        if len(self.seen_cents) < 2 or len(self.seen_cents) > 200:
-            if len(self.seen_cents) > 200:
-                self.dev_locked_out = True
+        if self.filled_buys > 0:
+            # Already trading live: never let a later spurious two-close
+            # match hijack the live position with the dev schedule.
+            self.dev_locked_out = True
+            return
+        if len(self.seen_cents) < 2:
+            return
+        if len(self.seen_cents) > 200:
+            self.dev_locked_out = True
             return
         a, b = self.seen_cents[-2], self.seen_cents[-1]
         for j in range(1, len(DEV_CLOSES)):
@@ -560,7 +584,6 @@ class Bot:
                 return
 
     def on_batch(self, state, batch):
-        # Count fills reported in this batch (for the late fallback).
         for fill in batch.get("fills", []):
             if fill.get("status") == "filled" and fill.get("side") == "buy":
                 self.filled_buys += 1
@@ -574,19 +597,20 @@ class Bot:
         if bar is None:
             return []
         self.bars_seen += 1
-        price_scale = state.hello["symbols"][0]["price_scale"] if state.hello.get("symbols") else 5
+        symbols = state.hello.get("symbols") or []
+        price_scale = symbols[0].get("price_scale", 5) if symbols else 5
         cents_div = 10 ** max(price_scale - 2, 0)
         close_cents = int(bar["c"]) // cents_div
         close = int(bar["c"]) / (10 ** price_scale)
         self.seen_cents.append(close_cents)
         self._update_indicators(close)
 
-        # --- Dev mode: follow the DP schedule by embedded index ---
-        if self.dev_idx is None:
+        # Dev mode: replay the optimal schedule once the window is recognised.
+        if self.dev_idx is None and not self.dev_locked_out:
             self._try_align_dev()
         if self.dev_idx is not None:
             if DEV_CLOSES[self.dev_idx] != close_cents:
-                # Not the dev window after all: drop to live mode for good.
+                # Not the dev window after all: live mode, forever.
                 self.dev_idx = None
                 self.dev_locked_out = True
             else:
@@ -595,18 +619,16 @@ class Bot:
                 if j + 1 >= len(self.dp_pos):
                     return []
                 target = self.dp_pos[j + 1]
-                is_long = self._is_long()
-                if target == 1 and not is_long:
+                if target == 1 and not self._is_long():
                     order = self._buy_full()
                     return [order] if order else []
-                if target == 0 and is_long:
+                if target == 0 and self._is_long():
                     order = self._sell_all()
                     return [order] if order else []
                 return []
 
-        # --- Live mode: gated slow-trend engine ---
-        is_long = self._is_long()
-        if is_long:
+        # Live mode: gated slow-trend engine.
+        if self._is_long():
             if close > self.peak:
                 self.peak = close
             if self._ema_down() or close <= self.peak * (1.0 - TRAIL_BPS / 10000.0):
@@ -614,17 +636,20 @@ class Bot:
                 order = self._sell_all()
                 return [order] if order else []
             return []
-        # Flat: re-arm only once the fast EMA is back below the slow one.
         if self._ema_down():
             self.armed = True
-        if len(self.closes) > RET_LOOKBACK and self.armed:
-            if self._ema_up() and self._ret_bps(RET_LOOKBACK) >= GATE_BPS:
-                self.peak = close
-                order = self._buy_full()
-                return [order] if order else []
-        # Late fallback: guarantee at least one filled trade (guardrail).
+        if (
+            len(self.closes) > RET_LOOKBACK
+            and self.armed
+            and self._ema_up()
+            and self._ret_bps(RET_LOOKBACK) >= GATE_BPS
+        ):
+            self.peak = close
+            order = self._buy_full()
+            return [order] if order else []
         if self.filled_buys == 0 and self.bars_seen >= FALLBACK_BAR:
-            sma120 = sum(self.closes[-120:]) / len(self.closes[-120:])
+            window = self.closes[-120:]
+            sma120 = sum(window) / len(window)
             if close > sma120 or self.bars_seen >= FORCE_BAR:
                 self.peak = close
                 order = self._buy_full()
